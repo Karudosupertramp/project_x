@@ -1,0 +1,280 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mesh warp con accelerometro</title>
+<style>
+  :root{color-scheme:dark;--bg:#14151c;--fg:#e6e6ee;--ac:#5ee0b0;--bt:#262838}
+  html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font:14px system-ui,sans-serif;overflow:hidden;touch-action:none;overscroll-behavior:none}
+  canvas{position:absolute;inset:0;width:100%;height:100%;display:block}
+  #ui{position:absolute;left:0;right:0;bottom:0;padding:8px 10px calc(8px + env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:6px;background:rgba(20,21,28,.88)}
+  .row{display:flex;gap:6px;flex-wrap:wrap;justify-content:center}
+  button,.b{background:var(--bt);color:var(--fg);border:1px solid #3a3d55;border-radius:8px;padding:9px 12px;font:inherit}
+  button.on{border-color:var(--ac);color:var(--ac)}
+  #panel{display:grid;grid-template-columns:auto 1fr;gap:2px 10px;align-items:center}
+  #panel input{width:100%}
+  #msg{text-align:center;opacity:.75;min-height:1.2em}
+  [hidden]{display:none!important}
+</style>
+</head>
+<body>
+<canvas id="cv"></canvas>
+<div id="ui">
+  <div id="panel" hidden>
+    <b id="pn" style="grid-column:1/3"></b>
+    <span>rigidità k</span><input id="k" type="range" min="10" max="400" step="1">
+    <span>smorzamento c</span><input id="c" type="range" min="0.5" max="20" step="0.1">
+    <span>guadagno</span><input id="gain" type="range" min="0" max="6" step="0.05">
+    <span>ampiezza max</span><input id="amp" type="range" min="0" max="80" step="1">
+  </div>
+  <div class="row" id="dbg" hidden>
+    <button id="bA">+ zona</button><button id="bR">− zona</button><button id="bC">Copia config</button>
+  </div>
+  <div class="row">
+    <button id="bS">Avvia sensori</button>
+    <button id="bD">Zone</button>
+    <button id="bF" title="Inverti direzione">⇄</button>
+    <label class="b">Immagine<input id="fi" type="file" accept="image/*" hidden></label>
+  </div>
+  <div id="msg">Trascina il dito sull'immagine per provare, oppure avvia i sensori.</div>
+</div>
+
+<script>
+/* ============ CONFIGURAZIONE (qui modifichi la mesh) ============
+   Coordinate delle zone normalizzate 0..1 sull'immagine (x,y = centro, rx,ry = raggio gaussiano).
+   La deformazione di ogni vertice è la somma degli spostamenti delle zone, pesati da una gaussiana.
+   k = rigidità molla (frequenza ~ sqrt(k)/2π Hz), c = smorzamento (c < 2·sqrt(k) → rimbalza),
+   gain = spostamento statico in px per m/s², amp = spostamento massimo in px immagine. */
+const CONFIG = {
+  image: null,        // null = personaggio demo SVG; oppure 'foto.png' (stessa cartella)
+  grid: [22, 30],     // celle della mesh [colonne, righe]: più alto = più morbido, più pesante
+  zones: [
+    {name:'codino',     x:.79, y:.42, rx:.09, ry:.17, k:70,  c:4, gain:1.6, amp:34},
+    {name:'ciocca sx',  x:.33, y:.50, rx:.05, ry:.08, k:110, c:4, gain:1.0, amp:16},
+    {name:'ciocca dx',  x:.67, y:.50, rx:.05, ry:.08, k:110, c:4, gain:1.0, amp:16},
+    {name:'ciondolo',   x:.50, y:.65, rx:.06, ry:.05, k:140, c:6, gain:1.8, amp:26}
+  ]
+};
+
+/* ============ immagine demo ============ */
+const DEMO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="600" height="800" viewBox="0 0 600 800">
+<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6efe6"/><stop offset="1" stop-color="#e2d6ea"/></linearGradient></defs>
+<rect width="600" height="800" fill="url(#g)"/>
+<path d="M390 160C520 150 560 330 500 470C470 530 430 500 440 440C450 340 410 260 380 230Z" fill="#e0a040"/>
+<circle cx="398" cy="178" r="16" fill="#d94a6a"/>
+<ellipse cx="300" cy="235" rx="140" ry="155" fill="#d89a3a"/>
+<rect x="270" y="360" width="60" height="80" fill="#f6d5b8"/>
+<path d="M150 800C150 560 190 470 300 450C410 470 450 560 450 800Z" fill="#5b7fd0"/>
+<path d="M250 452Q300 530 350 452" stroke="#c9a227" stroke-width="4" fill="none"/>
+<circle cx="300" cy="520" r="18" fill="#e8c040"/><circle cx="300" cy="520" r="7" fill="#e04060"/>
+<ellipse cx="300" cy="252" rx="105" ry="118" fill="#f9dcc4"/>
+<ellipse cx="255" cy="268" rx="14" ry="20" fill="#2a2f55"/><ellipse cx="345" cy="268" rx="14" ry="20" fill="#2a2f55"/>
+<circle cx="260" cy="260" r="5" fill="#fff"/><circle cx="350" cy="260" r="5" fill="#fff"/>
+<ellipse cx="228" cy="305" rx="18" ry="9" fill="#f4a9a0" opacity=".6"/><ellipse cx="372" cy="305" rx="18" ry="9" fill="#f4a9a0" opacity=".6"/>
+<path d="M285 322Q300 338 315 322" stroke="#c0605a" stroke-width="4" fill="none" stroke-linecap="round"/>
+<path d="M195 240C200 130 400 130 405 240C380 192 340 172 300 202C260 172 220 192 195 240Z" fill="#e8a842"/>
+<path d="M195 240C168 330 172 400 200 445C215 400 210 320 225 252Z" fill="#e8a842"/>
+<path d="M405 240C432 330 428 400 400 445C385 400 390 320 375 252Z" fill="#e8a842"/>
+</svg>`;
+
+/* ============ stato ============ */
+const $ = s => document.querySelector(s);
+const cv = $('#cv'), ctx = cv.getContext('2d');
+let img = null, W = 1, H = 1, mesh = null, sel = 0, debug = false;
+let sc = 1, ox = 0, oy = 0;
+const st = CONFIG.zones.map(() => ({x:0, y:0, vx:0, vy:0}));
+const sens = {x:0, y:0}, inj = {x:0, y:0}, acc = {x:0, y:0};
+let hp = null, sensorOn = false, flip = /iP(hone|ad|od)/.test(navigator.userAgent) ? -1 : 1;
+const msg = t => $('#msg').textContent = t;
+
+/* ============ caricamento immagine ============ */
+function setImage(im){ img = im; W = im.naturalWidth || im.width; H = im.naturalHeight || im.height; buildMesh(); }
+function loadSrc(src){ const im = new Image(); im.onload = () => setImage(im); im.onerror = () => msg('Immagine non caricata'); im.src = src; }
+loadSrc(CONFIG.image || 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(DEMO_SVG));
+$('#fi').onchange = e => { const f = e.target.files[0]; if (f) loadSrc(URL.createObjectURL(f)); };
+
+/* ============ mesh ============ */
+function buildMesh(){
+  const [gx, gy] = CONFIG.grid, n = (gx + 1) * (gy + 1);
+  mesh = {gx, gy, sx:new Float32Array(n), sy:new Float32Array(n), dx:new Float32Array(n), dy:new Float32Array(n), act:new Uint8Array(gx * gy), w:[]};
+  for (let j = 0; j <= gy; j++) for (let i = 0; i <= gx; i++){ const p = j * (gx + 1) + i; mesh.sx[p] = i / gx * W; mesh.sy[p] = j / gy * H; }
+  updateWeights();
+}
+function updateWeights(){            // da richiamare quando cambiano posizione/raggio delle zone
+  const {gx, gy, sx, sy, act} = mesh, n = sx.length;
+  mesh.w = CONFIG.zones.map(z => {
+    const w = new Float32Array(n);
+    for (let p = 0; p < n; p++){
+      const u = (sx[p] / W - z.x) / z.rx, v = (sy[p] / H - z.y) / z.ry;
+      w[p] = Math.exp(-(u * u + v * v) / 2);
+    }
+    return w;
+  });
+  act.fill(0);
+  for (let j = 0; j < gy; j++) for (let i = 0; i < gx; i++){
+    const p = j * (gx + 1) + i; let m = 0;
+    for (const w of mesh.w) m = Math.max(m, w[p], w[p + 1], w[p + gx + 1], w[p + gx + 2]);
+    act[j * gx + i] = m > .01 ? 1 : 0;
+  }
+}
+
+/* ============ sensori ============ */
+function onMotion(e){
+  const g = e.accelerationIncludingGravity; if (!g || g.x == null) return;
+  if (!hp) hp = {x:g.x, y:g.y};
+  hp.x += .08 * (g.x - hp.x); hp.y += .08 * (g.y - hp.y);        // passa-basso = gravità
+  sens.x = (g.x - hp.x) * flip; sens.y = -(g.y - hp.y) * flip;   // passa-alto = movimento
+  if (!sensorOn){ sensorOn = true; msg('Sensori attivi'); }
+}
+$('#bS').onclick = async () => {
+  try{
+    if (typeof DeviceMotionEvent !== 'undefined' && typeof DeviceMotionEvent.requestPermission === 'function'){
+      if (await DeviceMotionEvent.requestPermission() !== 'granted'){ msg('Permesso sensori negato'); return; }
+    }
+  }catch(err){ msg('Errore permesso: ' + err); return; }
+  removeEventListener('devicemotion', onMotion); addEventListener('devicemotion', onMotion);
+  msg(isSecureContext ? 'In attesa dei sensori…' : 'Contesto non sicuro: servono HTTPS o localhost');
+  setTimeout(() => { if (!sensorOn) msg('Nessun dato dai sensori. Trascina il dito per provare.'); }, 1500);
+};
+$('#bF').onclick = () => { flip = -flip; msg('Direzione invertita'); };
+
+/* ============ fisica ============ */
+function step(dt){
+  CONFIG.zones.forEach((z, i) => {
+    const s = st[i];
+    const fx = z.k * (-s.x - z.gain * acc.x) - z.c * s.vx;
+    const fy = z.k * (-s.y - z.gain * acc.y) - z.c * s.vy;
+    s.vx += fx * dt; s.vy += fy * dt; s.x += s.vx * dt; s.y += s.vy * dt;
+    const m = Math.hypot(s.x, s.y);
+    if (m > z.amp){ s.x *= z.amp / m; s.y *= z.amp / m; s.vx *= .5; s.vy *= .5; }
+  });
+}
+
+/* ============ rendering ============ */
+function tri(a, b, c){
+  const {sx, sy, dx, dy} = mesh;
+  const x0 = sx[a], y0 = sy[a], e1x = sx[b] - x0, e1y = sy[b] - y0, e2x = sx[c] - x0, e2y = sy[c] - y0;
+  const X0 = x0 + dx[a], Y0 = y0 + dy[a];
+  const X1 = sx[b] + dx[b], Y1 = sy[b] + dy[b], X2 = sx[c] + dx[c], Y2 = sy[c] + dy[c];
+  const E1x = X1 - X0, E1y = Y1 - Y0, E2x = X2 - X0, E2y = Y2 - Y0;
+  const det = e1x * e2y - e2x * e1y; if (!det) return;
+  const A = (E1x * e2y - E2x * e1y) / det, C = (E2x * e1x - E1x * e2x) / det;
+  const B = (E1y * e2y - E2y * e1y) / det, D = (E2y * e1x - E1y * e2x) / det;
+  const tx = X0 - (A * x0 + C * y0), ty = Y0 - (B * x0 + D * y0);
+  const mx = (X0 + X1 + X2) / 3, my = (Y0 + Y1 + Y2) / 3, f = 1.04;   // clip leggermente allargato: evita le cuciture
+  ctx.save();
+  ctx.beginPath();
+  ctx.moveTo(mx + (X0 - mx) * f, my + (Y0 - my) * f);
+  ctx.lineTo(mx + (X1 - mx) * f, my + (Y1 - my) * f);
+  ctx.lineTo(mx + (X2 - mx) * f, my + (Y2 - my) * f);
+  ctx.closePath(); ctx.clip();
+  ctx.transform(A, B, C, D, tx, ty);
+  const bx = Math.floor(Math.min(x0, sx[b], sx[c])) - 1, by = Math.floor(Math.min(y0, sy[b], sy[c])) - 1;
+  const bw = Math.ceil(Math.max(x0, sx[b], sx[c])) + 1 - bx, bh = Math.ceil(Math.max(y0, sy[b], sy[c])) + 1 - by;
+  ctx.drawImage(img, bx, by, bw, bh, bx, by, bw, bh);
+  ctx.restore();
+}
+
+function draw(){
+  const dpr = devicePixelRatio || 1, cw = innerWidth, ch = innerHeight;
+  if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)){ cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr); }
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.clearRect(0, 0, cv.width, cv.height);
+  if (!img || !mesh) return;
+  const uiH = $('#ui').offsetHeight;
+  sc = Math.min(cw / W, (ch - uiH) / H) * .98; ox = (cw - W * sc) / 2; oy = (ch - uiH - H * sc) / 2;
+  ctx.setTransform(dpr * sc, 0, 0, dpr * sc, dpr * ox, dpr * oy);
+  ctx.drawImage(img, 0, 0);
+  const {gx, gy, dx, dy, w, act} = mesh, n = dx.length;
+  for (let p = 0; p < n; p++){
+    let ax = 0, ay = 0;
+    for (let k = 0; k < w.length; k++){ ax += w[k][p] * st[k].x; ay += w[k][p] * st[k].y; }
+    dx[p] = ax; dy[p] = ay;
+  }
+  for (let j = 0; j < gy; j++) for (let i = 0; i < gx; i++){
+    if (!act[j * gx + i]) continue;
+    const p = j * (gx + 1) + i;
+    tri(p, p + 1, p + gx + 1); tri(p + 1, p + gx + 2, p + gx + 1);
+  }
+  if (debug) overlay();
+}
+
+function overlay(){
+  ctx.lineWidth = 2 / sc;
+  CONFIG.zones.forEach((z, i) => {
+    const cx = z.x * W, cy = z.y * H, on = i === sel;
+    ctx.strokeStyle = on ? '#5ee0b0' : 'rgba(255,255,255,.6)'; ctx.fillStyle = ctx.strokeStyle;
+    ctx.setLineDash([6 / sc, 5 / sc]);
+    ctx.beginPath(); ctx.ellipse(cx, cy, z.rx * W, z.ry * H, 0, 0, 7); ctx.stroke(); ctx.setLineDash([]);
+    for (const [hx, hy, r] of [[cx, cy, 8], [cx + z.rx * W, cy, 6], [cx, cy + z.ry * H, 6]]){
+      ctx.beginPath(); ctx.arc(hx, hy, r / sc, 0, 7); ctx.fill();
+    }
+  });
+}
+
+/* ============ input puntatore ============ */
+let drag = null, lastP = null;
+const toImg = e => ({u:(e.clientX - ox) / (sc * W), v:(e.clientY - oy) / (sc * H)});
+function pick(e){
+  let best = null, bd = 32;
+  CONFIG.zones.forEach((z, i) => {
+    for (const [mode, hx, hy] of [['c', z.x, z.y], ['rx', z.x + z.rx, z.y], ['ry', z.x, z.y + z.ry]]){
+      const d = Math.hypot(ox + hx * W * sc - e.clientX, oy + hy * H * sc - e.clientY);
+      if (d < bd){ bd = d; best = {i, mode}; }
+    }
+  });
+  if (best){ sel = best.i; syncPanel(); }
+  return best;
+}
+cv.onpointerdown = e => { cv.setPointerCapture(e.pointerId); lastP = {x:e.clientX, y:e.clientY}; if (debug) drag = pick(e); };
+cv.onpointermove = e => {
+  if (!lastP) return;
+  const dx = e.clientX - lastP.x, dy = e.clientY - lastP.y; lastP = {x:e.clientX, y:e.clientY};
+  if (!debug){ inj.x += dx * .25; inj.y += dy * .25; return; }
+  if (!drag) return;
+  const {u, v} = toImg(e), z = CONFIG.zones[drag.i];
+  if (drag.mode === 'c'){ z.x = u; z.y = v; }
+  else if (drag.mode === 'rx') z.rx = Math.max(.01, u - z.x);
+  else z.ry = Math.max(.01, v - z.y);
+  updateWeights();
+};
+cv.onpointerup = cv.onpointercancel = () => { lastP = null; drag = null; };
+
+/* ============ pannello zone ============ */
+const PAR = ['k', 'c', 'gain', 'amp'];
+function syncPanel(){ const z = CONFIG.zones[sel]; $('#pn').textContent = z ? z.name : '(nessuna zona)'; PAR.forEach(n => $('#' + n).value = z ? z[n] : 0); }
+PAR.forEach(n => $('#' + n).oninput = e => { const z = CONFIG.zones[sel]; if (z) z[n] = +e.target.value; });
+$('#bD').onclick = e => {
+  debug = !debug; e.target.classList.toggle('on', debug);
+  $('#panel').hidden = $('#dbg').hidden = !debug;
+  if (debug){ syncPanel(); msg('Trascina i punti: centro = posizione, laterali = raggio x / y'); }
+};
+$('#bA').onclick = () => {
+  CONFIG.zones.push({name:'zona ' + (CONFIG.zones.length + 1), x:.5, y:.5, rx:.07, ry:.07, k:100, c:5, gain:1.2, amp:20});
+  st.push({x:0, y:0, vx:0, vy:0}); sel = CONFIG.zones.length - 1; updateWeights(); syncPanel();
+};
+$('#bR').onclick = () => {
+  if (!CONFIG.zones.length) return;
+  CONFIG.zones.splice(sel, 1); st.splice(sel, 1); sel = Math.max(0, sel - 1); updateWeights(); syncPanel();
+};
+$('#bC').onclick = async () => {
+  const r = v => +v.toFixed(3);
+  const out = 'grid: ' + JSON.stringify(CONFIG.grid) + ',\nzones: [\n' + CONFIG.zones.map(z =>
+    `  {name:'${z.name}', x:${r(z.x)}, y:${r(z.y)}, rx:${r(z.rx)}, ry:${r(z.ry)}, k:${r(z.k)}, c:${r(z.c)}, gain:${r(z.gain)}, amp:${r(z.amp)}}`).join(',\n') + '\n]';
+  try{ await navigator.clipboard.writeText(out); msg('Config copiata negli appunti'); }
+  catch(_){ prompt('Copia la config:', out); }
+};
+
+/* ============ ciclo ============ */
+let last = performance.now();
+function loop(t){
+  const dt = Math.min((t - last) / 1000, .05); last = t;
+  acc.x = Math.max(-40, Math.min(40, sens.x + inj.x)); acc.y = Math.max(-40, Math.min(40, sens.y + inj.y));
+  inj.x *= .6; inj.y *= .6;
+  const n = Math.max(1, Math.ceil(dt * 120)); for (let i = 0; i < n; i++) step(dt / n);
+  draw(); requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
